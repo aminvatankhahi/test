@@ -1,17 +1,24 @@
-# test
+# Print Bridge
 
-A new Flutter project.
+A Windows desktop dashboard for managing a local printer bridge.
 
-## Getting Started
+The application provides a Windows-focused interface for:
 
-This project is a starting point for a Flutter application.
+- Bridge service status and start/stop controls
+- Printer discovery and default printer selection
+- Test-print actions
+- Recent connection and print activity
+- Windows startup and system-tray preferences
 
-A few resources to get you started if this is your first Flutter project:
+## Run
 
-- [Lab: Write your first Flutter app](https://docs.flutter.dev/get-started/codelab)
-- [Cookbook: Useful Flutter samples](https://docs.flutter.dev/cookbook)
+```bash
+flutter pub get
+flutter run -d windows
+```
 
-For help getting started with Flutter development, view the
-[online documentation](https://docs.flutter.dev/), which offers tutorials,
-samples, guidance on mobile development, and a full API reference.
-# test
+## Build
+
+```bash
+flutter build windows
+```
