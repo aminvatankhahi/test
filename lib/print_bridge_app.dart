@@ -1,4 +1,11 @@
+import 'dart:async';
+
 import 'package:flutter/material.dart';
+
+import 'bridge/bridge_server.dart';
+import 'bridge/bridge_service.dart';
+import 'bridge/usb_printer.dart';
+import 'bridge/usb_scanner.dart';
 
 class AppColors {
   static const background = Color(0xFFF5F7FB);
@@ -17,70 +24,120 @@ class AppColors {
 }
 
 class PrintBridgeDashboard extends StatefulWidget {
-  const PrintBridgeDashboard({super.key});
+  const PrintBridgeDashboard({super.key, this.autoStart = true});
+
+  /// Starts the USB services and the socket/HTTP servers as soon as the
+  /// dashboard is mounted.
+  final bool autoStart;
 
   @override
   State<PrintBridgeDashboard> createState() => _PrintBridgeDashboardState();
 }
 
 class _PrintBridgeDashboardState extends State<PrintBridgeDashboard> {
-  bool _bridgeRunning = true;
+  final BridgeService _service = BridgeService();
+  late final BridgeServer _server = BridgeServer(_service);
+
+  StreamSubscription<BridgeEvent>? _eventSubscription;
+  StreamSubscription<ScanEvent>? _scanSubscription;
+
+  bool _bridgeRunning = false;
   bool _discovering = false;
   bool _autoStart = true;
   bool _minimizeToTray = true;
   int _selectedPage = 0;
   int _selectedPrinter = 0;
 
-  final List<PrinterInfo> _printers = const [
-    PrinterInfo(
-      name: 'XP-80C',
-      detail: 'USB001 • چاپگر حرارتی ۸۰ میلی‌متری',
-      isOnline: true,
-    ),
-    PrinterInfo(
-      name: 'Microsoft Print to PDF',
-      detail: 'PORTPROMPT • چاپگر مجازی',
-      isOnline: true,
-    ),
-    PrinterInfo(
-      name: 'Kitchen Printer',
-      detail: '192.168.1.24 • شبکه محلی',
-      isOnline: false,
-    ),
-  ];
+  List<PrinterInfo> _printers = const [];
+  final List<ActivityItem> _activities = [];
+  ScanEvent? _lastScan;
 
-  final List<ActivityItem> _activities = [
-    const ActivityItem(
-      title: 'فاکتور #۱۲۸۴ با موفقیت چاپ شد',
-      subtitle: 'XP-80C • چند لحظه پیش',
-      type: ActivityType.success,
-    ),
-    const ActivityItem(
-      title: 'اتصال سرویس برقرار شد',
-      subtitle: 'پورت ۹۱۰۰ • ۸ دقیقه پیش',
-      type: ActivityType.info,
-    ),
-    const ActivityItem(
-      title: 'پرینتر آشپزخانه در دسترس نیست',
-      subtitle: 'Kitchen Printer • ۲۱ دقیقه پیش',
-      type: ActivityType.warning,
-    ),
-  ];
+  @override
+  void initState() {
+    super.initState();
+    _eventSubscription = _service.events.listen(_onBridgeEvent);
+    _scanSubscription = _service.scans.listen((scan) {
+      setState(() => _lastScan = scan);
+    });
+    if (widget.autoStart) {
+      _startBridge();
+    }
+  }
 
-  void _toggleBridge() {
+  @override
+  void dispose() {
+    _eventSubscription?.cancel();
+    _scanSubscription?.cancel();
+    _server.stop();
+    _service.dispose();
+    super.dispose();
+  }
+
+  void _onBridgeEvent(BridgeEvent event) {
+    if (!mounted) {
+      return;
+    }
     setState(() {
-      _bridgeRunning = !_bridgeRunning;
       _activities.insert(
         0,
         ActivityItem(
-          title: _bridgeRunning
-              ? 'سرویس Bridge اجرا شد'
-              : 'سرویس Bridge متوقف شد',
-          subtitle: 'همین حالا',
-          type: _bridgeRunning ? ActivityType.success : ActivityType.warning,
+          title: event.message,
+          subtitle: [event.detail, _formatTime(event.at)]
+              .whereType<String>()
+              .join(' • '),
+          type: switch (event.level) {
+            BridgeEventLevel.success => ActivityType.success,
+            BridgeEventLevel.warning => ActivityType.warning,
+            BridgeEventLevel.error => ActivityType.warning,
+            BridgeEventLevel.info => ActivityType.info,
+          },
         ),
       );
+      if (_activities.length > 40) {
+        _activities.removeRange(40, _activities.length);
+      }
+      _printers = _service.printers.map(_toPrinterInfo).toList();
+      if (_selectedPrinter >= _printers.length) {
+        _selectedPrinter = 0;
+      }
     });
+  }
+
+  Future<void> _startBridge() async {
+    try {
+      await _service.start();
+      await _server.start();
+      if (!mounted) {
+        return;
+      }
+      setState(() => _bridgeRunning = true);
+      _onBridgeEvent(BridgeEvent(
+        'سرویس Bridge اجرا شد',
+        detail: 'HTTP $kBridgeHttpPort • Socket $kBridgeSocketPort',
+        level: BridgeEventLevel.success,
+      ));
+    } catch (error) {
+      if (!mounted) {
+        return;
+      }
+      setState(() => _bridgeRunning = false);
+      _onBridgeEvent(BridgeEvent('اجرای سرویس ناموفق بود',
+          detail: '$error', level: BridgeEventLevel.error));
+    }
+  }
+
+  Future<void> _toggleBridge() async {
+    if (_bridgeRunning) {
+      await _server.stop();
+      if (!mounted) {
+        return;
+      }
+      setState(() => _bridgeRunning = false);
+      _onBridgeEvent(BridgeEvent('سرویس Bridge متوقف شد',
+          level: BridgeEventLevel.warning));
+      return;
+    }
+    await _startBridge();
   }
 
   Future<void> _discoverPrinters() async {
@@ -88,41 +145,56 @@ class _PrintBridgeDashboardState extends State<PrintBridgeDashboard> {
       return;
     }
     setState(() => _discovering = true);
-    await Future<void>.delayed(const Duration(milliseconds: 900));
-    if (!mounted) {
-      return;
+    try {
+      final printers = await _service.refreshPrinters();
+      if (!mounted) {
+        return;
+      }
+      setState(() {
+        _printers = printers.map(_toPrinterInfo).toList();
+        if (_selectedPrinter >= _printers.length) {
+          _selectedPrinter = 0;
+        }
+      });
+    } catch (error) {
+      _showMessage('جست‌وجوی پرینترها ناموفق بود: $error');
+    } finally {
+      if (mounted) {
+        setState(() => _discovering = false);
+      }
     }
-    setState(() {
-      _discovering = false;
-      _activities.insert(
-        0,
-        ActivityItem(
-          title: 'جست‌وجوی پرینترها کامل شد',
-          subtitle: '${_printers.length} دستگاه شناسایی شد • همین حالا',
-          type: ActivityType.info,
-        ),
-      );
-    });
   }
 
-  void _testPrint() {
-    final printer = _printers[_selectedPrinter];
-    if (!_bridgeRunning || !printer.isOnline) {
-      _showMessage('برای چاپ آزمایشی، سرویس و پرینتر باید آنلاین باشند.');
+  Future<void> _testPrint() async {
+    if (_printers.isEmpty) {
+      _showMessage('هیچ پرینتری شناسایی نشده است.');
       return;
     }
-    setState(() {
-      _activities.insert(
-        0,
-        ActivityItem(
-          title: 'برگه آزمایشی ارسال شد',
-          subtitle: '${printer.name} • همین حالا',
-          type: ActivityType.success,
-        ),
-      );
-    });
-    _showMessage('چاپ آزمایشی برای ${printer.name} ارسال شد.');
+    final printer = _printers[_selectedPrinter];
+    try {
+      await _service.printTestPage(printer.name);
+      _showMessage('چاپ آزمایشی برای ${printer.name} ارسال شد.');
+    } catch (error) {
+      _showMessage('چاپ آزمایشی ناموفق بود: $error');
+    }
   }
+
+  PrinterInfo _toPrinterInfo(BridgePrinter printer) {
+    final transport = switch (printer.transport) {
+      PrinterTransport.usb => 'USB',
+      PrinterTransport.network => 'شبکه',
+      PrinterTransport.virtual => 'مجازی',
+      PrinterTransport.other => 'سایر',
+    };
+    return PrinterInfo(
+      name: printer.name,
+      detail: '${printer.port} • $transport',
+      isOnline: printer.isOnline,
+    );
+  }
+
+  String _formatTime(DateTime at) =>
+      '${at.hour.toString().padLeft(2, '0')}:${at.minute.toString().padLeft(2, '0')}';
 
   void _showMessage(String message) {
     ScaffoldMessenger.of(context)
@@ -177,6 +249,7 @@ class _PrintBridgeDashboardState extends State<PrintBridgeDashboard> {
                             child: _DashboardContent(
                               bridgeRunning: _bridgeRunning,
                               discovering: _discovering,
+                              lastScan: _lastScan,
                               autoStart: _autoStart,
                               minimizeToTray: _minimizeToTray,
                               printers: _printers,
@@ -468,6 +541,7 @@ class _DashboardContent extends StatelessWidget {
   const _DashboardContent({
     required this.bridgeRunning,
     required this.discovering,
+    required this.lastScan,
     required this.autoStart,
     required this.minimizeToTray,
     required this.printers,
@@ -484,6 +558,7 @@ class _DashboardContent extends StatelessWidget {
 
   final bool bridgeRunning;
   final bool discovering;
+  final ScanEvent? lastScan;
   final bool autoStart;
   final bool minimizeToTray;
   final List<PrinterInfo> printers;
@@ -509,8 +584,18 @@ class _DashboardContent extends StatelessWidget {
             const SizedBox(height: 18),
             _SummaryGrid(
               bridgeRunning: bridgeRunning,
-              printer: printers[selectedPrinter],
+              printer: printers.isEmpty
+                  ? const PrinterInfo(
+                      name: 'یافت نشد',
+                      detail: 'پرینتری شناسایی نشده است',
+                      isOnline: false,
+                    )
+                  : printers[selectedPrinter.clamp(0, printers.length - 1)],
               printerCount: printers.length,
+              usbCount: printers
+                  .where((item) => item.detail.contains('USB'))
+                  .length,
+              lastScan: lastScan,
             ),
             const SizedBox(height: 18),
             if (wide)
@@ -689,11 +774,15 @@ class _SummaryGrid extends StatelessWidget {
     required this.bridgeRunning,
     required this.printer,
     required this.printerCount,
+    required this.usbCount,
+    required this.lastScan,
   });
 
   final bool bridgeRunning;
   final PrinterInfo printer;
   final int printerCount;
+  final int usbCount;
+  final ScanEvent? lastScan;
 
   @override
   Widget build(BuildContext context) {
@@ -711,7 +800,9 @@ class _SummaryGrid extends StatelessWidget {
           _SummaryCard(
             title: 'وضعیت اتصال',
             value: bridgeRunning ? 'متصل' : 'قطع',
-            detail: bridgeRunning ? 'localhost:9100' : 'سرویس متوقف است',
+            detail: bridgeRunning
+                ? 'localhost:$kBridgeHttpPort'
+                : 'سرویس متوقف است',
             icon: Icons.wifi_tethering_rounded,
             color: bridgeRunning ? AppColors.success : AppColors.danger,
             softColor: bridgeRunning
@@ -729,10 +820,20 @@ class _SummaryGrid extends StatelessWidget {
           _SummaryCard(
             title: 'دستگاه‌های شناسایی‌شده',
             value: '$printerCount پرینتر',
-            detail: '${printerCount - 1} دستگاه آنلاین',
+            detail: '$usbCount دستگاه USB',
             icon: Icons.device_hub_rounded,
             color: const Color(0xFF7C3AED),
             softColor: const Color(0xFFF5F3FF),
+          ),
+          _SummaryCard(
+            title: 'آخرین بارکد',
+            value: lastScan?.code ?? 'بدون اسکن',
+            detail: lastScan == null
+                ? 'اسکنر USB آماده دریافت است'
+                : 'اسکنر USB • ${lastScan!.source.name}',
+            icon: Icons.qr_code_scanner_rounded,
+            color: const Color(0xFF0E9384),
+            softColor: const Color(0xFFECFDF5),
           ),
         ];
         return Wrap(
